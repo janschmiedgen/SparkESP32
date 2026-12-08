@@ -18,6 +18,10 @@ publishes the same `stat` line (protocol v2, see docs/protocol.md) two ways:
     2. HTTP: GET /stat on :8787, polled by the display over Wi-Fi; GET /healthz is JSON
 A display whose firmware predates protocol v2 gets the v1 line it understands.
 
+A display that reads protocol v3 also gets the `users` and `top` lines of a usage file
+(--usage-file, default /run/spark-usage/usage), over USB only, when another service on
+the Spark keeps that file fresh (see UsageFeed). Nothing of it goes out over HTTP.
+
 The serial side streams only to a device that answers the `status` handshake with
 `fw=sparkesp32`, and after install.sh --only-this-display it opens no other device
 (see serial_loop). Installed by install.sh as a systemd service.
@@ -46,7 +50,7 @@ try:
 except ImportError:  # HTTP-only mode
     serial = None
 
-__version__ = "1.4.3"
+__version__ = "1.4.3-jan.1"
 log = logging.getLogger("sparkesp32")
 
 # The display's USB serial port: the chip's own USB-Serial/JTAG on most boards, or a
@@ -74,7 +78,11 @@ GPU_STALL_S = 10.0                    # it prints a line a second: this long sil
 NVSMI = ["nvidia-smi", "-i", "0", "--query-gpu=utilization.gpu,temperature.gpu,power.draw,"
          "clocks.sm,clocks_event_reasons.active", "--format=csv,noheader,nounits", "-lms", "1000"]
 NVSMI_FIELDS = 5
-PROTO = 2                             # the newest wire protocol this agent speaks
+PROTO = 3                             # the newest wire protocol this agent speaks (v3: usage lines)
+USAGE_FILE = "/run/spark-usage/usage"  # written by a usage collector on this Spark, if any
+USAGE_MAX_AGE_S = 60.0                # an older file is a stopped collector: nothing is sent
+USAGE_RESEND_S = 30.0                 # resend unchanged lines this often (a display just plugged in)
+USAGE_LINE = re.compile(r"(users|top)( [A-Za-z0-9_.:/-]{1,48}){2,11}")
 V1_TOKENS = 9                         # a v1 line is a v2 line without its last two fields
 MHZ_MAX = 10000                       # the firmware's range for gpu_mhz
 
@@ -396,6 +404,37 @@ def wire_line(line, proto):
     return line if proto >= 2 else " ".join(line.split()[:V1_TOKENS])
 
 
+class UsageFeed:
+    """The `users` and `top` lines of the usage file, for a protocol v3 display.
+
+    The file is written by a separate collector on this Spark (it needs rights this agent
+    deliberately lacks). Lines that don't look like usage lines are dropped, so a broken
+    or hostile file can't type arbitrary console commands on the display."""
+
+    def __init__(self, path, clock=time.time):
+        self.path, self.clock = path, clock
+        self._mtime, self._lines = None, []
+
+    def lines(self):
+        try:
+            st = os.stat(self.path)
+        except OSError:
+            self._mtime, self._lines = None, []
+            return []
+        if self.clock() - st.st_mtime > USAGE_MAX_AGE_S:
+            return []
+        if st.st_mtime != self._mtime:
+            try:
+                with open(self.path, encoding="ascii", errors="replace") as f:
+                    raw = f.read(4096).splitlines()
+            except OSError:
+                return []
+            self._mtime = st.st_mtime
+            lines = (r.strip() for r in raw)
+            self._lines = [ln for ln in lines if len(ln) < 240 and USAGE_LINE.fullmatch(ln)]
+        return self._lines
+
+
 def short_hostname():
     """This host's short name for the display title, or "-" if it isn't wire-safe."""
     name = socket.gethostname().split(".")[0]
@@ -630,6 +669,8 @@ def serial_loop(sampler, explicit_port, stop, display=None):
                  "--any-display)")
     # rejected: port -> (until, the device node it was), so a replug clears it however fast
     ser, last_at, rejected, proto = None, 0.0, {}, 1
+    usage = getattr(sampler, "usage", None)
+    usage_sent, usage_at = None, 0.0
     while not stop.is_set():
         try:
             if ser is None:
@@ -691,10 +732,18 @@ def serial_loop(sampler, explicit_port, stop, display=None):
                 log.info("display connected on %s (answered in %.1fs, protocol v%d)", port, took, proto)
                 sampler.display = {"state": "streaming", "port": port, "answered_in_s": took,
                                    "proto": proto}
+                usage_sent = None           # a new connection: the display has none yet
             line, at, _ = sampler.latest()
             if line and at != last_at:
                 ser.write((wire_line(line, proto) + "\n").encode())
                 last_at = at
+                if usage is not None and proto >= 3:
+                    lines = usage.lines()
+                    now = time.monotonic()
+                    if lines and (lines != usage_sent or now - usage_at > USAGE_RESEND_S):
+                        for ul in lines:
+                            ser.write((ul + "\n").encode())
+                        usage_sent, usage_at = lines, now
             if ser.in_waiting:              # drain console echo/replies so the
                 ser.read(ser.in_waiting)    # display's TX never backs up
             stop.wait(0.2)
@@ -732,6 +781,8 @@ def main():
                     help="read from the Sparkline agent at this URL, on this host (http://auto:PORT "
                          "for its default-route address; token in $SPARKLINE_TOKEN); install.sh "
                          "sets both when it finds one")
+    ap.add_argument("--usage-file", default=USAGE_FILE,
+                    help="usage lines for a protocol v3 display (default %(default)s; missing: none)")
     ap.add_argument("--version", action="version", version=__version__)
     args = ap.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
@@ -744,6 +795,7 @@ def main():
     sparkline = SparklineSource(args.sparkline_url, token) if args.sparkline_url and token else None
     gpu = GpuReader(stop)
     sampler = Sampler(gpu, sparkline)
+    sampler.usage = UsageFeed(args.usage_file)
     if sparkline is None:
         gpu.ensure_started()
         gpu.first.wait(2)          # so the first line already has GPU values, not "-"

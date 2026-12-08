@@ -509,7 +509,7 @@ def streaming_to(board):
 class SerialLoopTest(unittest.TestCase):
     """The link states serial_loop publishes for /healthz, with stand-in ports and boards."""
 
-    def run_loop(self, open_port, done, timeout=4.0, bridge=False, display=None, found=None):
+    def run_loop(self, open_port, done, timeout=4.0, bridge=False, display=None, found=None, usage=None):
         """serial_loop until done(display state). The agent finds one port (a temporary file's
         path), or what found(display) returns; `display` is the id install.sh saved."""
         with tempfile.NamedTemporaryFile() as dev:     # a port path that exists, like a real node
@@ -518,7 +518,7 @@ class SerialLoopTest(unittest.TestCase):
                 lambda display=None: found(display) if found else [(dev.name, bridge)]), open_port, 0.3
             line = "stat 1 2 3 4 5 6 7 h 2405 0"
             sampler = types.SimpleNamespace(display={"state": "searching"},
-                                            latest=lambda: (line, time.monotonic(), {}))
+                                            latest=lambda: (line, time.monotonic(), {}), usage=usage)
             stop = threading.Event()
             loop = threading.Thread(target=agent.serial_loop, args=(sampler, None, stop, display),
                                     daemon=True)
@@ -545,6 +545,22 @@ class SerialLoopTest(unittest.TestCase):
         d, _ = self.run_loop(lambda *a, **k: board, streaming_to(board))
         self.assertEqual(d["proto"], 2)
         self.assertIn(b"stat 1 2 3 4 5 6 7 h 2405 0\n", board.sent)
+
+    def test_a_v3_display_gets_the_usage_lines(self):
+        feed = types.SimpleNamespace(lines=lambda: ["users 1 40 ada 3 ada:100:1", "top a 15.09.2026 ada:12"])
+        board = BootingBoard(deaf=0, fw=b"fw=sparkesp32 version=1.4.3-jan.1 idf=v5.5.6 board=x proto=3")
+        d, _ = self.run_loop(lambda *a, **k: board, lambda d: b"top a" in board.sent, usage=feed)
+        self.assertEqual(d["proto"], 3)
+        self.assertIn(b"users 1 40 ada 3 ada:100:1\ntop a 15.09.2026 ada:12\n", board.sent)
+        # unchanged lines aren't sent with every sample
+        self.assertEqual(board.sent.count(b"users "), 1)
+
+    def test_a_v2_display_gets_no_usage_lines(self):
+        feed = types.SimpleNamespace(lines=lambda: ["users 1 40 ada 3 ada:100:1"])
+        board = BootingBoard(deaf=0, fw=b"fw=sparkesp32 version=1.4.3 idf=v5.5.6 board=x proto=2")
+        self.run_loop(lambda *a, **k: board, streaming_to(board), usage=feed)
+        time.sleep(0.5)
+        self.assertNotIn(b"users", board.sent)
 
     def test_a_silent_device_waits_for_a_replug(self):
         # found, not named: it may be any Espressif board or gadget, so it's asked once per plug-in
@@ -1052,6 +1068,31 @@ class SparklineSourceTest(unittest.TestCase):
         self.assertIsNone(src.read())               # no route, no Sparkline: we sample ourselves
         self.assertIn("unreachable", src.error)
         self.assertEqual(len(seen), 1)
+
+
+class UsageFeedTest(unittest.TestCase):
+    def feed(self, text, age=0.0):
+        with tempfile.NamedTemporaryFile("w", delete=False) as f:
+            f.write(text)
+        self.addCleanup(os.unlink, f.name)
+        if age:
+            t = time.time() - age
+            os.utime(f.name, (t, t))
+        return agent.UsageFeed(f.name)
+
+    def test_passes_only_usage_lines(self):
+        f = self.feed("users 2 41 hermes-ada 4 hermes-ada:62:1 sd:8:0\n"
+                      "top m - sl:48200 hermes-ada:34100\n"
+                      "top a 15.09.2026\n"
+                      "wifi pass hunter22\n"                       # not a usage line: dropped
+                      "users 1 2 ; rm -rf x\n"                     # characters a usage line never has
+                      "name x\n")
+        self.assertEqual(f.lines(), ["users 2 41 hermes-ada 4 hermes-ada:62:1 sd:8:0",
+                                     "top m - sl:48200 hermes-ada:34100", "top a 15.09.2026"])
+
+    def test_a_stale_or_missing_file_sends_nothing(self):
+        self.assertEqual(self.feed("users 0 0 - -\n", age=120).lines(), [])
+        self.assertEqual(agent.UsageFeed("/nonexistent/usage").lines(), [])
 
 
 if __name__ == "__main__":

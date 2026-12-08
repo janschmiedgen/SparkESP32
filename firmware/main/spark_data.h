@@ -18,7 +18,8 @@
 extern "C" {
 #endif
 
-#define SPARK_PROTO     2            // the newest protocol the parser reads (docs/protocol.md)
+#define SPARK_PROTO     3            // the newest protocol the console reads (docs/protocol.md;
+                                     // v3 adds the users/top lines, usage.h)
 #define SPARK_MAX_CORES 32           // shown in one heatmap row; extras ignored
 #define SPARK_UNKNOWN   INT32_MIN    // a field the host couldn't measure
 #define SPARK_HOST_MAX  63           // RFC 1123 label length

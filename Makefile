@@ -70,6 +70,9 @@ check:
 	$(CC) -std=c11 -Wall -Wextra -Werror -Itests/stubs -Ifirmware/main \
 	   tests/test_parser.c firmware/main/spark_data.c -o tests/.build/test_parser
 	tests/.build/test_parser
+	$(CC) -std=c11 -Wall -Wextra -Werror -Itests/stubs -Ifirmware/main \
+	   tests/test_usage.c firmware/main/usage.c firmware/main/spark_data.c -o tests/.build/test_usage
+	tests/.build/test_usage
 	$(CC) -std=c11 -Wall -Wextra -Werror -Ifirmware/main \
 	   tests/test_states.c firmware/main/link.c firmware/main/status.c -o tests/.build/test_states
 	tests/.build/test_states

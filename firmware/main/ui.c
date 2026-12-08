@@ -14,6 +14,7 @@
 #include "board.h"
 #include "net.h"
 #include "spark_data.h"
+#include "usage.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -286,14 +287,236 @@ void ui_set_name(const char *name)
     refresh_title();
 }
 
+// ---------------------------------------------------------------- pages
+// Each screen is a full-size, see-through container on the active screen; only the
+// current one is shown. Page 0 is the vitals screen above, unchanged.
+
+static lv_obj_t *s_pages[UI_PAGES], *s_dots[UI_PAGES];
+static int       s_page;
+static uint32_t  s_last_input_ms;
+
+typedef struct { lv_obj_t *dot, *name, *val, *track, *bar; } row_t;
+
+static lv_obj_t *s_live_load, *s_live_empty, *s_live_foot, *s_live_last;
+static row_t     s_lrow[USAGE_LIVE_MAX];
+static lv_obj_t *s_top_hdr[2];
+static row_t     s_trow[2][USAGE_TOP_MAX];
+
+static lv_obj_t *mkpage(lv_obj_t *root)
+{
+    lv_obj_t *p = lv_obj_create(root);
+    lv_obj_remove_style_all(p);
+    lv_obj_set_size(p, L->w, L->h);
+    lv_obj_set_pos(p, 0, 0);
+    lv_obj_set_scrollable(p, false);
+    return p;
+}
+
+static lv_obj_t *mkbox(lv_obj_t *p, int x, int y, int w, int h, lv_color_t c)
+{
+    lv_obj_t *b = lv_obj_create(p);
+    lv_obj_remove_style_all(b);
+    lv_obj_set_pos(b, x, y);
+    lv_obj_set_size(b, w, h);
+    lv_obj_set_style_radius(b, h / 2, 0);
+    lv_obj_set_style_bg_color(b, c, 0);
+    lv_obj_set_style_bg_opa(b, LV_OPA_COVER, 0);
+    lv_obj_set_scrollable(b, false);
+    return b;
+}
+
+// a row: [dot] name ............ value, and a bar under it across the width
+static void make_row(lv_obj_t *p, row_t *r, int y, bool with_dot)
+{
+    const lv_font_t *f = L->ring_val_font;
+    int lh = lv_font_get_line_height(f), m = L->margin, x = m + (with_dot ? 22 : 0);
+    int cw = L->w - 2 * m;
+    r->dot = with_dot ? mkbox(p, m, y + (lh - 12) / 2, 12, 12, C_TRACK) : NULL;
+    r->name = mklabel(p, f, C_WHITE, "");
+    lv_label_set_long_mode(r->name, LV_LABEL_LONG_MODE_DOTS);
+    lv_obj_set_size(r->name, cw - (x - m) - 110, lh);
+    lv_obj_set_pos(r->name, x, y);
+    r->val = mklabel(p, f, C_WHITE, "");
+    lv_obj_align(r->val, LV_ALIGN_TOP_RIGHT, -m, y);
+    r->track = mkbox(p, x, y + lh + 4, L->w - m - x, 8, C_TRACK);
+    r->bar = mkbox(r->track, 0, 0, 0, 8, C_GREEN);
+}
+
+static void show_row(row_t *r, bool show)
+{
+    if (r->dot) lv_obj_set_hidden(r->dot, !show);
+    lv_obj_set_hidden(r->name, !show);
+    lv_obj_set_hidden(r->val, !show);
+    lv_obj_set_hidden(r->track, !show);
+}
+
+static void set_bar(row_t *r, int64_t v, int64_t max)
+{
+    int w = lv_obj_get_width(r->track);
+    int bw = max > 0 ? (int)(v * w / max) : 0;
+    lv_obj_set_width(r->bar, bw < 8 && v > 0 ? 8 : bw);   // a sliver stays visible
+}
+
+static void build_live(lv_obj_t *p)
+{
+    int m = L->margin;
+    mklabel(p, L->title_font, C_WHITE, "Gerade aktiv");
+    lv_obj_set_pos(lv_obj_get_child(p, -1), m, L->title_y);
+    s_live_load = mklabel(p, &lv_font_montserrat_16, C_DIM, "");
+    lv_obj_align(s_live_load, LV_ALIGN_TOP_RIGHT, -m, L->status_y);
+    lv_obj_t *sub = mklabel(p, &lv_font_montserrat_14, C_DIM, "ANTEIL DER TOKENS, LETZTE 5 MINUTEN");
+    lv_obj_set_pos(sub, m, L->title_y + lv_font_get_line_height(L->title_font) + 8);
+    int y0 = L->h * 96 / 480, step = L->h * 62 / 480;
+    for (int i = 0; i < USAGE_LIVE_MAX; i++) make_row(p, &s_lrow[i], y0 + i * step, true);
+    s_live_empty = mklabel(p, L->title_font, C_DIM, "");
+    lv_obj_align(s_live_empty, LV_ALIGN_CENTER, 0, -20);
+    s_live_foot = mklabel(p, &lv_font_montserrat_16, C_DIM, "");
+    lv_obj_set_pos(s_live_foot, m, L->h - L->h * 62 / 480);
+    s_live_last = s_live_foot;     // one footer line: who sent the last request
+}
+
+static void build_top(lv_obj_t *p)
+{
+    int m = L->margin;
+    mklabel(p, L->title_font, C_WHITE, "Nutzung");
+    lv_obj_set_pos(lv_obj_get_child(p, -1), m, L->title_y);
+    lv_obj_t *unit = mklabel(p, &lv_font_montserrat_16, C_DIM, "TOKENS");
+    lv_obj_align(unit, LV_ALIGN_TOP_RIGHT, -m, L->status_y);
+    int hy[2] = { L->h * 68 / 480, L->h * 262 / 480 }, step = L->h * 56 / 480;
+    for (int s = 0; s < 2; s++) {
+        s_top_hdr[s] = mklabel(p, &lv_font_montserrat_14, C_DIM, s ? "SEIT BEGINN" : "DIESEN MONAT");
+        lv_obj_set_pos(s_top_hdr[s], m, hy[s]);
+        for (int i = 0; i < USAGE_TOP_MAX; i++) make_row(p, &s_trow[s][i], hy[s] + 24 + i * step, false);
+    }
+}
+
+static void fmt_ktok(char *buf, size_t n, int32_t k)
+{
+    if (k >= 100000)     snprintf(buf, n, "%ld M", (long)(k / 1000));
+    else if (k >= 1000)  snprintf(buf, n, "%ld.%ld M", (long)(k / 1000), (long)(k % 1000 / 100));
+    else                 snprintf(buf, n, "%ld k", (long)k);
+}
+
+static void fmt_age(char *buf, size_t n, int32_t s)
+{
+    if (s == SPARK_UNKNOWN)  snprintf(buf, n, "?");
+    else if (s < 60)         snprintf(buf, n, "gerade eben");
+    else if (s < 3600)       snprintf(buf, n, "vor %ld min", (long)(s / 60));
+    else if (s < 86400)      snprintf(buf, n, "vor %ld h", (long)(s / 3600));
+    else                     snprintf(buf, n, "vor %ld Tagen", (long)(s / 86400));
+}
+
+static void update_live(void)
+{
+    char buf[64], age[24];
+    bool fresh = usage_fresh(g_live.fed_ms, g_live.valid);
+    int n = fresh ? g_live.n : 0;
+    for (int i = 0; i < USAGE_LIVE_MAX; i++) {
+        row_t *r = &s_lrow[i];
+        show_row(r, i < n);
+        if (i >= n) continue;
+        const usage_row_t *u = &g_live.rows[i];
+        lv_label_set_text(r->name, u->name);
+        lv_obj_set_style_text_color(r->name, u->active ? C_WHITE : C_DIM, 0);
+        snprintf(buf, sizeof(buf), "%ld%%", (long)u->val);
+        lv_label_set_text(r->val, buf);
+        lv_obj_set_style_bg_color(r->dot, u->active ? C_GREEN : C_TRACK, 0);
+        lv_obj_set_style_bg_color(r->bar, u->active ? C_GREEN : C_DIM, 0);
+        set_bar(r, u->val, 100);
+    }
+    lv_obj_set_hidden(s_live_empty, n > 0);
+    lv_label_set_text(s_live_empty, fresh ? "Niemand aktiv" : "Keine Nutzungsdaten");
+
+    if (!fresh || g_live.running == SPARK_UNKNOWN) lv_label_set_text(s_live_load, "");
+    else if (g_live.running == 0)                  lv_label_set_text(s_live_load, "LEERLAUF");
+    else {
+        snprintf(buf, sizeof(buf), "%ld %s", (long)g_live.running, g_live.running == 1 ? "ANFRAGE" : "ANFRAGEN");
+        if (g_live.tok_s != SPARK_UNKNOWN)
+            snprintf(buf + strlen(buf), sizeof(buf) - strlen(buf), "  %ld TOK/S", (long)g_live.tok_s);
+        lv_label_set_text(s_live_load, buf);
+    }
+    lv_obj_align(s_live_load, LV_ALIGN_TOP_RIGHT, -L->margin, L->status_y);
+
+    if (fresh && g_live.last_name[0]) {
+        fmt_age(age, sizeof(age), g_live.last_age_s);
+        snprintf(buf, sizeof(buf), "Zuletzt: %s, %s", g_live.last_name, age);
+        lv_label_set_text(s_live_last, buf);
+    } else {
+        lv_label_set_text(s_live_last, fresh ? "" : "Der Agent liefert keine Nutzungsdaten");
+    }
+}
+
+static void update_top(void)
+{
+    char buf[40];
+    const usage_top_t *t[2] = { &g_top_month, &g_top_all };
+    for (int s = 0; s < 2; s++) {
+        bool fresh = usage_fresh(t[s]->fed_ms, t[s]->valid);
+        int n = fresh ? t[s]->n : 0;
+        if (s == 1) {
+            if (fresh && t[s]->label[0]) snprintf(buf, sizeof(buf), "SEIT %s", t[s]->label);
+            else snprintf(buf, sizeof(buf), "SEIT BEGINN");
+            lv_label_set_text(s_top_hdr[s], buf);
+        }
+        int32_t max = n ? t[s]->rows[0].val : 0;
+        for (int i = 0; i < USAGE_TOP_MAX; i++) {
+            row_t *r = &s_trow[s][i];
+            show_row(r, i < n);
+            if (i >= n) continue;
+            snprintf(buf, sizeof(buf), "%d  %s", i + 1, t[s]->rows[i].name);
+            lv_label_set_text(r->name, buf);
+            fmt_ktok(buf, sizeof(buf), t[s]->rows[i].val);
+            lv_label_set_text(r->val, buf);
+            set_bar(r, t[s]->rows[i].val, max);
+        }
+    }
+}
+
+static void update_pages(void)
+{
+    if (s_page == 1) update_live();
+    if (s_page == 2) update_top();
+}
+
+static void show_page(void)
+{
+    for (int i = 0; i < UI_PAGES; i++) {
+        lv_obj_set_hidden(s_pages[i], i != s_page);
+        lv_obj_set_style_bg_color(s_dots[i], i == s_page ? C_WHITE : C_TRACK, 0);
+    }
+    update_pages();
+}
+
+void ui_page_set(int page)
+{
+    if (page < 0 || page >= UI_PAGES) return;
+    s_page = page;
+    s_last_input_ms = spark_now_ms();
+    show_page();
+}
+
+void ui_page_step(int delta) { ui_page_set(((s_page + delta) % UI_PAGES + UI_PAGES) % UI_PAGES); }
+int  ui_page(void) { return s_page; }
+
 void ui_init(const char *name)
 {
     lv_display_t *d = lv_display_get_default();
     L = layout_for(lv_display_get_horizontal_resolution(d), lv_display_get_vertical_resolution(d));
-    s_scr = lv_screen_active();
-    lv_obj_set_style_bg_color(s_scr, C_BG, 0);
-    lv_obj_set_style_bg_opa(s_scr, LV_OPA_COVER, 0);
-    lv_obj_set_scrollable(s_scr, false);
+    lv_obj_t *root = lv_screen_active();
+    lv_obj_set_style_bg_color(root, C_BG, 0);
+    lv_obj_set_style_bg_opa(root, LV_OPA_COVER, 0);
+    lv_obj_set_scrollable(root, false);
+    for (int i = 0; i < UI_PAGES; i++) s_pages[i] = mkpage(root);
+    s_scr = s_pages[0];
+    build_live(s_pages[1]);
+    build_top(s_pages[2]);
+    for (int i = 0; i < UI_PAGES; i++) {        // where you are: dots along the bottom edge
+        s_dots[i] = mkbox(root, L->w / 2 + i * 16 - (UI_PAGES - 1) * 8 - 4, L->h - 11, 8, 8, C_TRACK);
+#if BOARD_DISPLAY_MONO
+        lv_obj_set_style_border_width(s_dots[i], 1, 0);
+        lv_obj_set_style_border_color(s_dots[i], C_TRACK, 0);
+#endif
+    }
 
     // header: title (dot-truncated so it can't run into the status) + liveness
     s_name = mklabel(s_scr, L->title_font, C_WHITE, "");
@@ -351,6 +574,7 @@ void ui_init(const char *name)
 
     s_temp_val = make_tile(0, "DEVICE TEMP");
     s_pow_val = make_tile(1, "DEVICE POWER");
+    show_page();
 }
 
 // one row across the width, inside the page margins
@@ -483,8 +707,18 @@ static void update(bool now)
     }
 }
 
-void ui_update(void) { update(false); }
-void ui_update_now(void) { update(true); }
+void ui_update(void)
+{
+    if (s_page != 0 && spark_now_ms() - s_last_input_ms > UI_PAGE_RETURN_MS) ui_page_set(0);
+    update(false);
+    update_pages();
+}
+
+void ui_update_now(void)
+{
+    update(true);
+    update_pages();
+}
 
 void ui_rebuild(void)
 {

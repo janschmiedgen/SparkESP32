@@ -1,5 +1,5 @@
 idf_component_register(
-    SRCS "main.c" "ui.c" "spark_data.c" "settings.c" "net.c" "console_cmds.c" "link.c" "status.c"
+    SRCS "main.c" "ui.c" "spark_data.c" "settings.c" "net.c" "console_cmds.c" "link.c" "status.c" "usage.c" "input.c"
     INCLUDE_DIRS "."
     PRIV_REQUIRES
         board
@@ -7,6 +7,7 @@ idf_component_register(
         console
         esp_driver_usb_serial_jtag
         esp_driver_uart
+        esp_driver_gpio
         mbedtls
         esp_wifi
         esp_netif

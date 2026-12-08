@@ -88,6 +88,13 @@ reader that asks for it:
   appends `?v=2` (or `&v=2`) to its configured URL. Every agent release ignores a query
   it doesn't know and answers v1, which the new parser still takes.
 
+- **v3 (this fork, janschmiedgen/SparkESP32).** A board whose handshake says `proto=3`
+  also takes `users` and `top` lines: who uses the Spark now, and who used it most this
+  month and all time (format: `firmware/main/usage.h`). The agent sends them over USB
+  only, and only when a usage file on the Spark is fresh (`--usage-file`, default
+  `/run/spark-usage/usage`, written by a separate collector); `/stat` over HTTP is
+  unchanged and carries no usage data. The stat line itself is the same as v2.
+
 Per-core values share one token because ESP-IDF's console splits a line into at most 31
 arguments, and a token per core would run out on bigger machines.
 

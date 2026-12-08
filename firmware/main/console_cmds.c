@@ -2,6 +2,9 @@
 //
 //   stat <cpu> <gpu> <mem_used_mb> <mem_total_mb> <temp_c> <power_dw> <cores> <host>
 //                      one sample (sparkesp32-agent pushes these 1/s over USB)
+//   users ... | top ...  who uses the Spark (protocol v3, usage.h); the agent forwards them
+//   page [n]           show screen n (0 vitals, 1 active users, 2 top users)
+//   input              button and touch counters (bench QA)
 //   name <text>        header title, saved (quote it: name "Lab Spark"; name "" = hostname)
 //   rot none|ccw|cw    screen rotation, saved
 //   wifi [show] | ssids <a,b> | pass <pw> | url <url> | scan | clear
@@ -16,6 +19,8 @@
 #include "settings.h"
 #include "spark_data.h"
 #include "ui.h"
+#include "usage.h"
+#include "input.h"
 
 #include <ctype.h>
 #include <stdarg.h>
@@ -161,11 +166,48 @@ static int cmd_stat(int argc, char **argv)
     return 0;
 }
 
+static int cmd_usage(int argc, char **argv)
+{
+    const char *why = NULL;
+    if (display_lock(3000) != ESP_OK) { printf("ERR lock\n"); return 1; }
+    int rc = !strcmp(argv[0], "users") ? usage_apply_users(argc, argv, &why) : usage_apply_top(argc, argv, &why);
+    if (rc == 0) ui_update();
+    display_unlock();
+    if (rc != 0) {
+        printf("ERR %s %s\n", argv[0], why);
+        return 1;
+    }
+    printf("OK %s\n", argv[0]);
+    return 0;
+}
+
+static int cmd_page(int argc, char **argv)
+{
+    if (display_lock(3000) != ESP_OK) { printf("ERR lock\n"); return 1; }
+    if (argc > 1) {
+        int p = atoi(argv[1]);
+        if (p < 0 || p >= UI_PAGES) { display_unlock(); printf("ERR usage: page 0-%d\n", UI_PAGES - 1); return 1; }
+        ui_page_set(p);
+    }
+    int p = ui_page();
+    display_unlock();
+    printf("OK page %d\n", p);
+    return 0;
+}
+
+static int cmd_input(int argc, char **argv)
+{
+    input_counts_t c = input_counts();
+    printf("OK input next=%u prev=%u touch_edges=%u taps=%u\n", c.next, c.prev, c.touch_edges, c.taps);
+    return 0;
+}
+
 static int cmd_demo(int argc, char **argv)
 {
     int load = argc > 1 ? atoi(argv[1]) : 42;
     if (display_lock(3000) != ESP_OK) { printf("ERR lock\n"); return 1; }
     spark_demo(load);
+    usage_demo();
     ui_update_now();
     display_unlock();
     printf("OK demo %d\n", load);
@@ -312,6 +354,10 @@ void console_start(void)
         { .command = "rot",    .help = "rotation none|ccw|cw",     .func = cmd_rot },
         { .command = "wifi",   .help = "wifi config / scan",       .func = cmd_wifi },
         { .command = "status", .help = "state (handshake line 1)", .func = cmd_status },
+        { .command = "users",  .help = "who is active (v3)",       .func = cmd_usage },
+        { .command = "top",    .help = "who used it most (v3)",    .func = cmd_usage },
+        { .command = "page",   .help = "show screen 0-2",          .func = cmd_page },
+        { .command = "input",  .help = "button/touch counters",    .func = cmd_input },
         { .command = "demo",   .help = "synthetic sample",         .func = cmd_demo },
         { .command = "shot",   .help = "dump framebuffer",         .func = cmd_shot },
     };

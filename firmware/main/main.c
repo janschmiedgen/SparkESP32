@@ -13,6 +13,7 @@
 #include "board.h"
 #include "console_cmds.h"
 #include "display.h"
+#include "input.h"
 #include "net.h"
 #include "settings.h"
 #include "ui.h"
@@ -65,6 +66,7 @@ void app_main(void)
 
     net_start();
     xTaskCreatePinnedToCore(tick_task, "tick", 6144, NULL, 5, NULL, 0);
+    input_start();
     console_start();
     ESP_LOGI(TAG, "SparkESP32 up");
 }
